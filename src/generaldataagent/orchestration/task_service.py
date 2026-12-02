@@ -17,6 +17,7 @@ from generaldataagent.contracts import (
 from generaldataagent.orchestration.checkpoints import ProtectedSqliteSaver
 from generaldataagent.orchestration.metric_analysis import MetricAnalysisRuntime
 from generaldataagent.orchestration.questions import certified_query, resolve_question
+from generaldataagent.orchestration.task_context_snapshot import load_task_context_snapshot
 from generaldataagent.orchestration.task_events import TaskEventJournal
 from generaldataagent.orchestration.task_questions import (
     MetricQuestionTask,
@@ -297,6 +298,16 @@ class MetricTaskService:
 
                 guard()
                 self.events.ensure_started(claim.record.task_id, claim.actor)
+                task_context = None
+                if claim.context_binding is not None:
+                    if self.business_context is None:
+                        raise PermissionError("task_context_binding_unavailable")
+                    task_context = load_task_context_snapshot(
+                        self.business_context.store,
+                        claim.actor,
+                        claim.context_binding,
+                        guard,
+                    )
                 # The ledger's existing idempotent registration never resets spent usage
                 # or the deadline. Queue wait time does not start the execution budget.
                 self.budgets.register(claim.record.task_id, claim.actor, Budget())
@@ -307,6 +318,7 @@ class MetricTaskService:
                     claim.actor,
                     thread_id=str(claim.record.thread_id),
                     recover_registered=True,
+                    task_context=task_context,
                 )
                 guard()
                 if result.get("task_id") != str(claim.record.task_id):

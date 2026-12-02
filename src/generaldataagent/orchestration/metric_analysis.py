@@ -1,5 +1,6 @@
 """Certified metric analysis wired through the phase-one LangGraph."""
 
+import json
 from collections.abc import Callable, Mapping
 from contextlib import nullcontext
 from typing import Any, Protocol
@@ -42,10 +43,12 @@ from generaldataagent.orchestration.questions import (
     validate_metric_query,
 )
 from generaldataagent.orchestration.state import PhaseOneState
+from generaldataagent.orchestration.task_context_snapshot import TaskContextSnapshot
 from generaldataagent.orchestration.task_events import TaskEventJournal, TaskPhase
 from generaldataagent.orchestration.workflow import PhaseOneServices, build_phase_one_graph
 from generaldataagent.policy import PolicyEngine
 from generaldataagent.policy.budgets import TaskBudgetLedger
+from generaldataagent.security.dlp import TextDLPScanner
 from generaldataagent.security.source import ScopedQueryExecutor
 from generaldataagent.tools import SqlGuard, SQLiteReadOnlyExecutor, ToolGateway
 from generaldataagent.tools.sqlite_guarded import GuardedSQLiteReadOnlyExecutor
@@ -129,6 +132,9 @@ class MetricAnalysisRuntime:
         self.artifacts = artifacts
         self.audit = audit
         self.narrator = narrator
+        # Per-execution only: never queued or checkpointed, so revocation cannot be undone by
+        # replaying a stale copy of the background.
+        self._task_context: TaskContextSnapshot | None = None
         self.sql_guard = SqlGuard(dialect="sqlite")
         self.gateway = ToolGateway(
             policy or PolicyEngine(),
@@ -156,7 +162,11 @@ class MetricAnalysisRuntime:
         *,
         thread_id: str | None = None,
         recover_registered: bool = False,
+        task_context: TaskContextSnapshot | None = None,
     ) -> dict[str, Any]:
+        if task_context is not None and not isinstance(task_context, TaskContextSnapshot):
+            raise TypeError("task_context_snapshot_required")
+        self._task_context = task_context
         self._guard_execution()
         if recover_registered and (
             self.composition is None
@@ -300,7 +310,16 @@ class MetricAnalysisRuntime:
         with context:
             return self.graph.invoke(state, config)
 
-    def resume(self, thread_id: str, actor: ActorContext) -> dict[str, Any]:
+    def resume(
+        self,
+        thread_id: str,
+        actor: ActorContext,
+        *,
+        task_context: TaskContextSnapshot | None = None,
+    ) -> dict[str, Any]:
+        if task_context is not None and not isinstance(task_context, TaskContextSnapshot):
+            raise TypeError("task_context_snapshot_required")
+        self._task_context = task_context
         if self.checkpointer is None:
             raise PermissionError("durable_checkpoint_not_configured")
         with self.checkpointer.execution(
@@ -454,6 +473,22 @@ class MetricAnalysisRuntime:
                 "row_count": payload["row_count"],
                 "query": state["metric_query"],
             }
+            if self._task_context is not None:
+                context_evidence = self._task_context.evidence()
+                # The loader already scanned it; a direct caller must not bypass that.
+                TextDLPScanner().check(
+                    json.dumps(context_evidence, ensure_ascii=False, sort_keys=True).encode()
+                )
+                narrative_evidence["business_context"] = context_evidence
+                self._emit(
+                    "analysis.context_injected",
+                    state,
+                    {
+                        "context_version": self._task_context.version,
+                        "content_hash": self._task_context.content_hash,
+                        "entry_count": len(self._task_context.value.entries),
+                    },
+                )
             if self.routed_narrator is not None:
                 narrative, usage = self.routed_narrator.generate(
                     narrative_evidence,
@@ -486,6 +521,8 @@ class MetricAnalysisRuntime:
             else:
                 narrative = self.narrator.generate(narrative_evidence)
             narrative_payload = narrative.model_dump(mode="json")
+            # Model prose is an egress surface even when the provider is local or cached.
+            TextDLPScanner().check(json.dumps(narrative_payload, ensure_ascii=False).encode())
             narrative_artifact = self.artifacts.put_json(
                 task_id=request.task_id,
                 artifact_type="llm_narrative",
