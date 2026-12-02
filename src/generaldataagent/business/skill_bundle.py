@@ -1,6 +1,9 @@
 """Bounded composition of explicitly supplied, admitted Skill instructions."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any
 
 from generaldataagent.business.extensions import ExtensionAdmission, SkillDefinition
 from generaldataagent.contracts import ActorContext
@@ -9,6 +12,126 @@ MAX_DEFINITIONS = 64
 MAX_SKILLS = 32
 MAX_DEPTH = 8
 MAX_RENDERED_CHARS = 16000
+
+SkillReference = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class SkillLoadStep:
+    """Admitted metadata for one Skill; the prompt body stays outside the plan."""
+
+    name: str
+    version: str
+    digest: str
+    inputs: tuple[str, ...]
+    required_data_domains: tuple[str, ...]
+    max_tool_calls: int
+    max_tokens: int
+    max_seconds: int
+
+    @property
+    def reference(self) -> SkillReference:
+        return ("skill", self.name, self.version, self.digest)
+
+    @property
+    def key(self) -> str:
+        return f"{self.name}@{self.version}"
+
+
+@dataclass(frozen=True)
+class SkillLoadPlan:
+    """Pinned metadata for an entire closure, before any prompt body is rendered."""
+
+    actor: ActorContext
+    context: Mapping[str, str]
+    task_budget: Any | None
+    steps: tuple[SkillLoadStep, ...]
+
+    @property
+    def references(self) -> tuple[SkillReference, ...]:
+        return tuple(step.reference for step in self.steps)
+
+
+def plan_skill_bundle(
+    admission: ExtensionAdmission,
+    root: SkillDefinition,
+    actor: ActorContext,
+    context: Mapping[str, str],
+    *,
+    dependencies: Mapping[str, SkillDefinition] | None = None,
+    task_budget=None,
+) -> SkillLoadPlan:
+    """Admit every Skill, input, domain and budget before reading any prompt body.
+
+    "Metadata first" is an ordering guarantee, not a second content source: the
+    caller still supplies the reviewed definitions, but release is refused when
+    a body no longer matches the digest pinned here. A later revocation or scope
+    change is rechecked at release and again after every body has rendered.
+    """
+    literal_context = dict(context)
+    definitions = _definitions(root, dependencies)
+    ordered = _dependency_order(root, definitions)
+    steps = []
+    for skill in ordered:
+        reference = admission._check_skill_metadata(
+            skill, actor, literal_context, task_budget=task_budget
+        )
+        steps.append(
+            SkillLoadStep(
+                name=skill.name,
+                version=skill.version,
+                digest=reference[3],
+                inputs=tuple(skill.inputs),
+                required_data_domains=tuple(skill.required_data_domains),
+                max_tool_calls=skill.budget.max_tool_calls,
+                max_tokens=skill.budget.max_tokens,
+                max_seconds=skill.budget.max_seconds,
+            )
+        )
+    return SkillLoadPlan(
+        actor=actor,
+        context=MappingProxyType(literal_context),
+        task_budget=task_budget,
+        steps=tuple(steps),
+    )
+
+
+def release_skill_bundle(
+    admission: ExtensionAdmission,
+    plan: SkillLoadPlan,
+    *,
+    root: SkillDefinition,
+    dependencies: Mapping[str, SkillDefinition] | None = None,
+) -> tuple[str, tuple[SkillReference, ...]]:
+    """Release prompt bodies only after the whole plan was admitted."""
+    if not isinstance(plan, SkillLoadPlan):
+        raise TypeError("skill_load_plan_required")
+    definitions = _definitions(root, dependencies)
+    expected = {step.key for step in plan.steps}
+    if set(definitions) != expected:
+        raise ValueError("skill_release_definitions_mismatch")
+    sections = []
+    for step in plan.steps:
+        skill = definitions[step.key]
+        if admission.skill_hash(skill) != step.digest:
+            raise PermissionError("skill_content_changed_after_plan")
+        reference = admission._check_skill_metadata(
+            skill, plan.actor, plan.context, task_budget=plan.task_budget
+        )
+        if reference != step.reference:
+            raise PermissionError("skill_metadata_changed_after_plan")
+        sections.append((skill, admission._render_skill_content(skill, plan.context)))
+    # A revocation during rendering must refuse the assembled bundle too.
+    for step in plan.steps:
+        admission.require(*step.reference, plan.actor)
+    rendered = (
+        sections[0][1]
+        if len(sections) == 1
+        else "\n\n".join(f"Skill {skill.name}@{skill.version}\n{text}" for skill, text in sections)
+    )
+    if len(rendered) > MAX_RENDERED_CHARS:
+        raise ValueError("rendered_skill_bundle_too_large")
+    return rendered, plan.references
 
 
 def render_skill_bundle(
@@ -19,39 +142,22 @@ def render_skill_bundle(
     *,
     dependencies: Mapping[str, SkillDefinition] | None = None,
     task_budget=None,
-) -> tuple[str, tuple[tuple[str, str, str, str], ...]]:
+) -> tuple[str, tuple[SkillReference, ...]]:
     """Resolve supplied name@version definitions without loading code or granting tools.
 
     Instructions share one literal context and one caller-owned task budget.
     Dependency ceilings are compatibility declarations, not additive execution
     allocations. The existing gateway/model controls still meter actual work.
     """
-    literal_context = dict(context)
-    definitions = _definitions(root, dependencies)
-    # Preserve the legacy single-Skill text and admission behavior, while never
-    # letting an unadmitted root borrow an admitted dependency's authority.
-    root_text, root_reference = admission._render_skill_leaf(
-        root, actor, literal_context, task_budget=task_budget
+    plan = plan_skill_bundle(
+        admission,
+        root,
+        actor,
+        context,
+        dependencies=dependencies,
+        task_budget=task_budget,
     )
-    ordered = _dependency_order(root, definitions)
-    sections, references = [], []
-    for skill in ordered:
-        text, reference = (
-            (root_text, root_reference)
-            if skill is root
-            else admission._render_skill_leaf(
-                skill, actor, literal_context, task_budget=task_budget
-            )
-        )
-        sections.append(f"Skill {skill.name}@{skill.version}\n{text}")
-        references.append(reference)
-    rendered = root_text if len(ordered) == 1 else "\n\n".join(sections)
-    if len(rendered) > MAX_RENDERED_CHARS:
-        raise ValueError("rendered_skill_bundle_too_large")
-    # A revocation during rendering must refuse the assembled bundle too.
-    for reference in references:
-        admission.require(*reference, actor)
-    return rendered, tuple(references)
+    return release_skill_bundle(admission, plan, root=root, dependencies=dependencies)
 
 
 def ordered_skill_definitions(
