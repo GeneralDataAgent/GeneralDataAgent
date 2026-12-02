@@ -182,7 +182,24 @@ class ExtensionAdmission:
             self, skill, actor, context, dependencies=dependencies, task_budget=task_budget
         )
 
-    def _render_skill_leaf(self, skill, actor, context, *, task_budget=None):
+    def plan_skill_bundle(
+        self,
+        skill: SkillDefinition,
+        actor: ActorContext,
+        context: Mapping[str, str],
+        *,
+        dependencies: Mapping[str, SkillDefinition] | None = None,
+        task_budget: Any | None = None,
+    ):
+        """Admit and bound every Skill in the closure before any prompt is rendered."""
+        from generaldataagent.business.skill_bundle import plan_skill_bundle
+
+        return plan_skill_bundle(
+            self, skill, actor, context, dependencies=dependencies, task_budget=task_budget
+        )
+
+    def _check_skill_metadata(self, skill, actor, context, *, task_budget=None):
+        """Pin admission and all declared bounds without reading the prompt body."""
         reference = ("skill", skill.name, skill.version, self.skill_hash(skill))
         self.require(*reference, actor)
         if any(type(value) is not str for value in context.values()):
@@ -203,11 +220,19 @@ class ExtensionAdmission:
                 allowed = getattr(task_budget, name, None)
                 if allowed is not None and value > allowed:
                     raise PermissionError("skill_budget_exceeds_task_budget")
+        return reference
+
+    def _render_skill_content(self, skill, context):
+        """Render one already-admitted Skill body with literal substitution and DLP."""
         text = Template(skill.prompt_template).substitute(context)
         if len(text) > 16000:
             raise ValueError("rendered skill is too large")
         TextDLPScanner().check(text.encode())
-        return text, reference
+        return text
+
+    def _render_skill_leaf(self, skill, actor, context, *, task_budget=None):
+        reference = self._check_skill_metadata(skill, actor, context, task_budget=task_budget)
+        return self._render_skill_content(skill, context), reference
 
     @contextmanager
     def tool_scope(self, request: ToolRequest):

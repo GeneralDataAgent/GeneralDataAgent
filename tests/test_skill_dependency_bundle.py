@@ -11,6 +11,7 @@ from generaldataagent.agents.factory import build_supervisor
 from generaldataagent.agents.specs import SPECIALIST_SPECS
 from generaldataagent.business.extensions import ExtensionAdmission
 from generaldataagent.business.governance import CapabilityRegistry
+from generaldataagent.business.skill_bundle import release_skill_bundle
 from generaldataagent.contracts import Budget
 
 CONTEXT = {"domain": "commerce", "question": "revenue"}
@@ -283,3 +284,76 @@ def test_factory_retains_dependency_references_and_rechecks_them_on_use(tmp_path
     with pytest.raises(PermissionError, match="capability_not_admitted"):
         graph.invoke({})
     assert inner.calls == 1
+
+
+def test_metadata_admission_precedes_any_prompt_rendering(tmp_path, monkeypatch):
+    root, leaf = skill("root", dependencies=("leaf@v1",)), skill("leaf")
+    admission = service(tmp_path, [leaf])  # The root is deliberately not admitted.
+    from string import Template as RealTemplate
+
+    rendered = []
+
+    def template(*args, **kwargs):
+        rendered.append(args)
+        return RealTemplate(*args, **kwargs)
+
+    monkeypatch.setattr("generaldataagent.business.extensions.Template", template)
+    with pytest.raises(PermissionError, match="capability_not_admitted"):
+        admission.render_skill_bundle(root, ACTOR, CONTEXT, dependencies=keyed([leaf]))
+    # The admitted leaf must not be rendered before the root's metadata is refused.
+    assert rendered == []
+
+
+def test_plan_is_metadata_only_and_release_renders_the_whole_closure(tmp_path, monkeypatch):
+    root = skill("root", dependencies=("leaf@v1",), prompt_template="Root $question")
+    leaf = skill("leaf", prompt_template="Leaf $question")
+    admission = service(tmp_path, [root, leaf])
+    from string import Template as RealTemplate
+
+    rendered = []
+
+    def template(*args, **kwargs):
+        rendered.append(args)
+        return RealTemplate(*args, **kwargs)
+
+    monkeypatch.setattr("generaldataagent.business.extensions.Template", template)
+    plan = admission.plan_skill_bundle(root, ACTOR, CONTEXT, dependencies=keyed([leaf]))
+    assert rendered == []
+    assert [step.name for step in plan.steps] == ["leaf", "root"]
+    assert all(step.digest.startswith("sha256:") for step in plan.steps)
+    text, refs = release_skill_bundle(admission, plan, root=root, dependencies=keyed([leaf]))
+    assert rendered and len(rendered) == 2
+    assert "Leaf revenue" in text and "Root revenue" in text
+    assert refs == plan.references
+
+
+def test_release_refuses_content_replaced_after_plan(tmp_path):
+    root = skill("root", dependencies=("leaf@v1",))
+    leaf = skill("leaf")
+    admission = service(tmp_path, [root, leaf])
+    plan = admission.plan_skill_bundle(root, ACTOR, CONTEXT, dependencies=keyed([leaf]))
+    changed = root.model_copy(update={"prompt_template": "Changed reviewed procedure"})
+    with pytest.raises(PermissionError, match="skill_content_changed_after_plan"):
+        release_skill_bundle(admission, plan, root=changed, dependencies=keyed([leaf]))
+
+
+def test_release_refuses_revocation_between_plan_and_content(tmp_path):
+    root = skill("root", dependencies=("leaf@v1",))
+    leaf = skill("leaf")
+    admission = service(tmp_path, [root, leaf])
+    plan = admission.plan_skill_bundle(root, ACTOR, CONTEXT, dependencies=keyed([leaf]))
+    admission.registry.revoke("leaf", "v1")
+    with pytest.raises(PermissionError, match="capability_not_admitted"):
+        release_skill_bundle(admission, plan, root=root, dependencies=keyed([leaf]))
+
+
+def test_release_requires_the_exact_planned_closure(tmp_path):
+    root = skill("root", dependencies=("leaf@v1",))
+    leaf = skill("leaf")
+    admission = service(tmp_path, [root, leaf])
+    plan = admission.plan_skill_bundle(root, ACTOR, CONTEXT, dependencies=keyed([leaf]))
+    with pytest.raises(ValueError, match="skill_release_definitions_mismatch"):
+        release_skill_bundle(admission, plan, root=root)
+    extra = skill("extra")
+    with pytest.raises(ValueError, match="skill_release_definitions_mismatch"):
+        release_skill_bundle(admission, plan, root=root, dependencies=keyed([leaf, extra]))
