@@ -32,6 +32,7 @@ from generaldataagent.contracts import (
 )
 from generaldataagent.contracts.routing_snapshot import RoutingSnapshot
 from generaldataagent.llm.routed import RoutedNarrator
+from generaldataagent.llm.summarization import INLINE_CONTEXT_CHARS, RoutedSummarizer
 from generaldataagent.observability import JsonlAuditSink
 from generaldataagent.observability.alerts import CriticalAlertRouter
 from generaldataagent.observability.verified_audit import VerifiedAuditSink
@@ -71,6 +72,7 @@ class MetricAnalysisRuntime:
         audit: JsonlAuditSink | VerifiedAuditSink | None = None,
         narrator: NarrativeGenerator | None = None,
         routed_narrator: RoutedNarrator | None = None,
+        context_summarizer: RoutedSummarizer | None = None,
         production_mode: bool = False,
         alerts: CriticalAlertRouter | None = None,
         budgets: TaskBudgetLedger | None = None,
@@ -108,6 +110,14 @@ class MetricAnalysisRuntime:
         ):
             raise ValueError("routed narration must share the analysis task budget ledger")
         self.routed_narrator = routed_narrator
+        if context_summarizer is not None:
+            if not isinstance(context_summarizer, RoutedSummarizer):
+                raise ValueError("context_summarizer_required")
+            if narrator is None and routed_narrator is None:
+                raise ValueError("context_summarization_requires_narration")
+            if budgets is None or context_summarizer.executor.budgets is not budgets:
+                raise ValueError("context summarization must share the analysis task budget ledger")
+        self.context_summarizer = context_summarizer
         if production_mode and (
             not isinstance(checkpointer, ProtectedSqliteSaver)
             or budgets is None
@@ -475,10 +485,40 @@ class MetricAnalysisRuntime:
             }
             if self._task_context is not None:
                 context_evidence = self._task_context.evidence()
+                serialized = json.dumps(context_evidence, ensure_ascii=False, sort_keys=True)
                 # The loader already scanned it; a direct caller must not bypass that.
-                TextDLPScanner().check(
-                    json.dumps(context_evidence, ensure_ascii=False, sort_keys=True).encode()
-                )
+                TextDLPScanner().check(serialized.encode())
+                if self.context_summarizer is not None and len(serialized) > INLINE_CONTEXT_CHARS:
+                    # Larger background is compressed through an admitted, budget-reserved
+                    # route. The summary is prompt background only; version and hash below
+                    # still pin the exact confirmed source.
+                    source = "\n".join(
+                        f"{entry.kind} | {entry.term} | {entry.text}"
+                        for entry in self._task_context.value.entries
+                    )
+                    summary, summary_usage = self.context_summarizer.summarize(
+                        source, task_id=request.task_id, actor=actor
+                    )
+                    context_evidence = {
+                        "schema_version": "1.0",
+                        "version": self._task_context.version,
+                        "content_hash": self._task_context.content_hash,
+                        "summarized": True,
+                        "summary": summary.text,
+                    }
+                    self._emit(
+                        "analysis.context_summarized",
+                        state,
+                        {
+                            "context_version": self._task_context.version,
+                            "content_hash": self._task_context.content_hash,
+                            "entry_count": len(self._task_context.value.entries),
+                            "summary_chars": len(summary.text),
+                            "model": summary_usage["model"],
+                            "model_version": summary_usage["version"],
+                            "cached": summary_usage["cached"],
+                        },
+                    )
                 narrative_evidence["business_context"] = context_evidence
                 self._emit(
                     "analysis.context_injected",
