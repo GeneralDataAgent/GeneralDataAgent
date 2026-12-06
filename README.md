@@ -22,5 +22,7 @@ startup, data-science and data-engineering examples, provider configuration, and
 
 - [System documentation](docs/README.md): English architecture, ADRs, usage, and operations.
 - [System architecture](docs/architecture/system-architecture.md).
-- [Workspace planning and progress](../docs/README.md): phase plans, development status, and acceptance records.
-- [Validation records](../docs/validation/README.md): historical runs and machine-readable evidence.
+- [Workspace planning and progress](https://github.com/GeneralDataAgent/docs/blob/main/README.md): phase plans, development status, and acceptance records.
+- [Validation records](https://github.com/GeneralDataAgent/docs/blob/main/validation/README.md): historical runs and machine-readable evidence.
+
+Planning, progress, and validation live in the private [GeneralDataAgent/docs](https://github.com/GeneralDataAgent/docs) repository; check out `GeneralDataAgent` and `docs` side by side to use relative links locally.
