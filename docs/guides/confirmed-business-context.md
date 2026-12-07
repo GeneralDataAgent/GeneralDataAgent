@@ -4,7 +4,8 @@ The local opt-in context memory stores bounded background the person explicitly 
 up to 50 `business_definition` or `project_context` entries per confirmed snapshot. It is **cited
 context only**. It cannot grant permissions, change tool policy, bypass approval or budgets, alter a
 certified metric calculation, or rewrite an accepted task payload. It is not a general agent write
-tool, and execution-time injection remains a separate governed slice.
+tool. The pinned version is injected at execution time into metered narrative evidence; full
+layered context loading remains later work.
 
 ## API and assembly
 
@@ -95,7 +96,13 @@ Acceptance, execution and result/evidence access require the selected version to
 the current active version in the exact private scope. Replacement, revocation or expiry
 denies these operations, without substituting another version. Task metadata remains readable
 for diagnosis/citation. The pointer is never added to executable queries, graph state, prompts,
-SQL, tool policy, approvals or budgets; full layered context loading remains later work.
+SQL, tool policy, approvals or budgets; full layered context loading remains later work. At
+execution time the worker loads the exact pinned version and injects its content into metered
+narrative evidence only. If the serialized evidence exceeds 4,000 chars, it is first summarized
+through the metered route (same task budget, admission, and DLP); narrative evidence then carries
+only `version`, `content_hash`, `summarized: true`, and the bounded summary. The snapshot bound is
+12,000 chars (term + text), the summary source bound is 14,000 chars, and the summary output bound
+is 2,000 chars.
 
 The workspace consumer lets users read, review and explicitly select a version when creating
 a metric task. It freezes that selection and the intent key on first submission, checks the
@@ -113,9 +120,12 @@ Revocation is **not physical erasure**: encrypted history remains available for 
 until a separately reviewed retention policy removes an inactive row. Default capacity is 1000
 retained rows per exact scope (operator configurable 1–10000); further confirmations fail closed, but
 revoking the latest revision and citing history are still allowed. Secure erasure, key rotation,
-shared/production storage, artifact-sourced qualification of definitions, and execution-time context
-injection remain later lifecycle work. Rollback disables context assembly and retains the encrypted
-DB/key/audit; analysis, result and display-preference endpoints keep their existing contracts.
+shared/production storage, and artifact-sourced qualification of definitions remain later lifecycle
+work. Rollback disables context assembly and retains the encrypted DB/key/audit; analysis, result and
+display-preference endpoints keep their existing contracts.
+
+Entries containing an email address or phone number fail DLP at narration/summarization, and the
+task fails closed.
 
 ```bash
 uv run python -m examples.business_context_demo
