@@ -490,14 +490,17 @@ class MetricAnalysisRuntime:
                 TextDLPScanner().check(serialized.encode())
                 if self.context_summarizer is not None and len(serialized) > INLINE_CONTEXT_CHARS:
                     # Larger background is compressed through an admitted, budget-reserved
-                    # route. The summary is prompt background only; version and hash below
-                    # still pin the exact confirmed source.
-                    source = "\n".join(
-                        f"{entry.kind} | {entry.term} | {entry.text}"
-                        for entry in self._task_context.value.entries
-                    )
+                    # route. The summary is prompt background only; the summary itself
+                    # is bound to the exact pinned snapshot by passing the canonical
+                    # serialized evidence as the source and the snapshot's own
+                    # content_hash as its hash (Issue #129, Option A). The model now
+                    # sees canonical JSON instead of pipe-joined prose lines, so
+                    # entries containing "|" or newlines cannot collide.
                     summary, summary_usage = self.context_summarizer.summarize(
-                        source, task_id=request.task_id, actor=actor
+                        serialized,
+                        task_id=request.task_id,
+                        actor=actor,
+                        source_hash=self._task_context.content_hash,
                     )
                     context_evidence = {
                         "schema_version": "1.0",
