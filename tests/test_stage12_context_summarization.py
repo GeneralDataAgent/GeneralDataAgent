@@ -191,7 +191,10 @@ def test_large_context_is_summarized_and_only_version_hash_and_summary_are_injec
     result = runtime.run(query(), actor(), task_context=pinned)
     assert result["status"] == "completed"
     assert len(seen["summary"]) == 1
-    assert source_of(pinned) in seen["summary"][0]
+    # The model now sees the canonical serialized evidence (JSON), not the
+    # pipe-joined prose rebuild, so the pipe-joined form must not appear.
+    assert serialized in seen["summary"][0]
+    assert source_of(pinned) not in seen["summary"][0]
 
     injected = seen["narrative"][-1]["business_context"]
     assert injected == {
@@ -224,6 +227,91 @@ def test_large_context_is_summarized_and_only_version_hash_and_summary_are_injec
             (result["validation_result"]["task_id"],),
         ).fetchone()
     assert calls >= 2 and cost > 0
+
+
+def test_summary_source_hash_binds_pinned_snapshot(tmp_path):
+    """Issue #129, Option A: the summary hash is the pinned snapshot hash.
+
+    Entries containing "|" and newlines are exactly the case the old
+    pipe-joined rebuild could not distinguish; canonical JSON can.
+    """
+    runtime, seen, _, _ = routed_runtime(tmp_path)
+    entries = tuple(
+        BusinessContextEntry(
+            term=f"term-{index}",
+            text="scope " + " ".join(f"line-{index}-{chunk};" for chunk in range(120)),
+        )
+        for index in range(4)
+    )
+    entries = (
+        entries[0].model_copy(update={"text": "a | b\nc | d\n" + entries[0].text}),
+    ) + entries[1:]
+    pinned = snapshot(entries)
+    serialized = json.dumps(pinned.evidence(), ensure_ascii=False, sort_keys=True)
+    assert len(serialized) > INLINE_CONTEXT_CHARS
+
+    captured = {}
+    original = runtime.context_summarizer.summarize
+
+    def spy(source, *, task_id, actor, source_hash=None):
+        captured["source"] = source
+        captured["source_hash"] = source_hash
+        return original(source, task_id=task_id, actor=actor, source_hash=source_hash)
+
+    runtime.context_summarizer.summarize = spy
+    result = runtime.run(query(), actor(), task_context=pinned)
+    assert result["status"] == "completed"
+    assert captured["source"] == serialized
+    assert captured["source_hash"] == pinned.content_hash
+    assert serialized in seen["summary"][0]
+    assert source_of(pinned) not in captured["source"]
+    assert source_of(pinned) not in seen["summary"][0]
+
+
+def test_summarizer_source_hash_defaults_to_hash_of_source(tmp_path):
+    from generaldataagent.business.actions import content_hash
+
+    runtime, _, _, _ = routed_runtime(tmp_path)
+    summarizer = runtime.context_summarizer
+    task_id = runtime.run(query(), actor(), task_context=snapshot())["validation_result"]["task_id"]
+
+    pinned = large_snapshot()
+    serialized = json.dumps(pinned.evidence(), ensure_ascii=False, sort_keys=True)
+    summary, _ = summarizer.summarize(
+        serialized, task_id=task_id, actor=actor(), source_hash=pinned.content_hash
+    )
+    assert summary.source_hash == pinned.content_hash
+
+    default_summary, _ = summarizer.summarize("plain source", task_id=task_id, actor=actor())
+    assert default_summary.source_hash == content_hash("plain source")
+
+
+def test_max_size_snapshot_serializes_within_summary_bounds(tmp_path):
+    """Pin the size-budget chain: 12,000-char snapshot < 14,000 source bound < 16,000 prompt."""
+    from generaldataagent.business.optimization import RoutingRequest
+    from generaldataagent.llm.summarization import SUMMARY_INSTRUCTION, SummarySettings
+
+    entries = tuple(
+        BusinessContextEntry(term=chr(ord("a") + index), text="a" * 1999) for index in range(6)
+    )
+    pinned = snapshot(entries)
+    assert sum(len(entry.term) + len(entry.text) for entry in pinned.value.entries) == 12_000
+    serialized = json.dumps(pinned.evidence(), ensure_ascii=False, sort_keys=True)
+    max_source = SummarySettings(prompt_version="v1", policy_version="v1").max_source_chars
+    assert len(serialized) < max_source
+    prompt = f"{SUMMARY_INSTRUCTION}\n\n{serialized}"
+    prompt_max = next(
+        item.max_length
+        for item in RoutingRequest.model_fields["prompt"].metadata
+        if hasattr(item, "max_length")
+    )
+    assert len(prompt) < prompt_max
+
+    runtime, seen, _, _ = routed_runtime(tmp_path)
+    result = runtime.run(query(), actor(), task_context=pinned)
+    assert result["status"] == "completed"
+    assert len(seen["summary"]) == 1
+    assert seen["narrative"][-1]["business_context"]["summarized"] is True
 
 
 def test_summary_cannot_bypass_budget_admission_or_dlp(tmp_path):

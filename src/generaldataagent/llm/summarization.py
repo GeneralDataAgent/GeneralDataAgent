@@ -59,14 +59,28 @@ class RoutedSummarizer:
         self.executor, self.settings = executor, settings
         self.authorization_version = authorization_version
 
-    def summarize(self, source: str, *, task_id: UUID, actor: ActorContext) -> tuple[Summary, dict]:
+    def summarize(
+        self,
+        source: str,
+        *,
+        task_id: UUID,
+        actor: ActorContext,
+        source_hash: str | None = None,
+    ) -> tuple[Summary, dict]:
         settings = self.settings
         if not isinstance(source, str) or not source:
             raise ValueError("summary_source_empty")
         if len(source) > settings.max_source_chars:
             raise ValueError("summary_source_too_large")
-        # Bind the exact prompt source; the caller records the context version separately.
-        source_hash = content_hash(source)
+        # Bind the exact prompt source. By default the hash is computed over the
+        # source string; a caller that summarizes a pinned snapshot may instead
+        # pass that snapshot's own content_hash, so the returned Summary is
+        # provably bound to the exact pinned version (Issue #129, Option A).
+        # Passing the canonical serialized evidence as the source is not enough
+        # on its own: content_hash(str) hashes the JSON-encoded string, while
+        # the snapshot hash is over the canonical value dict.
+        if source_hash is None:
+            source_hash = content_hash(source)
         # Scan before the request is built; the executor repeats this on the wire payload.
         TextDLPScanner().check(source.encode())
         prompt = f"{SUMMARY_INSTRUCTION}\n\n{source}"
